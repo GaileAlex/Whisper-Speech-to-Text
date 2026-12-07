@@ -9,6 +9,7 @@ import re
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -17,6 +18,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 
+import numpy as np
 from faster_whisper import BatchedInferencePipeline, WhisperModel, decode_audio
 from faster_whisper.vad import VadOptions, get_speech_timestamps
 from flask import Flask, Response, jsonify, request
@@ -90,6 +92,22 @@ CUE_MAX_CHARS = 84
 CUE_PAUSE_SECONDS = 1.0
 INITIAL = re.compile(r"^\w\.$")
 
+# Who speaks when in a file, when the page asks for it: diarize.py (pyannote community-1), a process of its own, loads
+# its model while the file is decoded and works on the GPU after the decoding. Measured 2026-12-07 on 4 AMI meetings of
+# 4 people: 0.4-2.2% of the speech given to a wrong voice with the number given (sherpa-onnx with CAM++: 1.7-5.9%),
+# "auto" found 4 voices in all of them (sherpa-onnx: 3 and 8 in two); ~0.025 of the length of the audio on the GPU
+# (an hour in ~1.5 min after the decoding), up to 2.7 GB of VRAM. On the CPU it took 0.67 of the length: GPU only
+DIARIZE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "diarize.py")
+MAX_SPEAKERS = 8
+# the map of the voices: a frame of this many seconds
+VOICE_FRAME = 0.02
+# a word in no turn of a voice takes the voice nearest to it within this time, else the voice of the word before
+VOICE_NEAR_SECONDS = 1.0
+# A run of words of another voice this short inside a sentence (no sentence end before it or at its end) is taken for a
+# mistake of the diarization: a voice does not change in the middle of a sentence for a word or two
+ISLAND_WORDS = 2
+ISLAND_SECONDS = 1.0
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("whisper")
 # huggingface_hub logs every HTTP request to the Hub on model load
@@ -132,8 +150,10 @@ PREHEAT_PIECE = 64 << 20
 # cv-imagegen-app holds the GPU on this ask (POST /api/gpu/hold): the running prompt waits and gives VRAM back until
 # ROOM_MB is free (2026-11-02: 3.6 -> 7.6 GB free within a second during a Wan job). Empty URL = no ask
 GPU_HOLD_URL = os.getenv("GPU_HOLD_URL", "")
-# the VRAM of a loaded model (float16, measured 2026-10-12: large-v3 3.6 GB, the Estonian model 2.0 GB) plus a batch
-ROOM_MB = {MAIN: 4608, "et": 3072}
+# the VRAM of a loaded model (float16, measured 2026-10-12: large-v3 3.6 GB, the Estonian model 2.0 GB) plus a batch;
+# the diarization of a file took up to 2.7 GB (2026-12-07, a meeting of 36 min)
+DIARIZATION = "diarization"
+ROOM_MB = {MAIN: 4608, "et": 3072, DIARIZATION: 3072}
 # how long a load waits for the room before it goes on anyway
 ROOM_WAIT = 5.0
 # the hold covers the load and the recognition after it; cv-app renews it while the speech goes on
@@ -225,13 +245,17 @@ def make_room(key):
         with urllib.request.urlopen(ask, timeout=3) as answer:
             answer.read()
     except OSError as e:
-        log.warning("No room asked for %s: %s", model_label(key), e)
+        log.warning("No room asked for %s: %s", room_label(key), e)
         return
     while (free is None or free < need) and time.monotonic() - started < ROOM_WAIT:
         time.sleep(0.2)
         free = free_vram_mb()
-    log.info("Room for %s: %s MB free of %d MB asked, %.1f s", model_label(key), free, need,
+    log.info("Room for %s: %s MB free of %d MB asked, %.1f s", room_label(key), free, need,
              time.monotonic() - started)
+
+
+def room_label(key):
+    return key if key == DIARIZATION else model_label(key)
 
 
 def unload_model(key):
@@ -405,13 +429,17 @@ def transcribe():
 def transcribe_file():
     """A long recording uploaded as a file: decoded in batches, which is several times faster than /transcribe.
 
-    Form: file, language (empty or none - detected), max_seconds (the longest audio accepted).
+    Form: file, language (empty or none - detected), max_seconds (the longest audio accepted), speakers (absent - the
+    voices are not told apart, "auto" - their number is found, 2-MAX_SPEAKERS - the number of the voices).
     Before the work starts, a file that cannot be taken is refused with a status and {"error", "reason"}: reason
     "decode" (400, not an audio file ffmpeg can read), "video" (415, has a video track), "too_long" (413, with
     "seconds"). Then the answer is a stream of JSON lines (application/x-ndjson):
     {"stage": "converting"}, {"stage": "recognizing", "progress": 0.0-1.0}, {"stage": "checking"} and at the end
     {"result": {"text", "language", "duration", "segments": [{"start", "end", "text"}]}} or {"error", "reason"}
     (reason "decode", "too_long", or "internal" for any other failure); the segments are subtitles (up to CUE_MAX_SECONDS) made of the word timestamps.
+    With speakers asked for, {"stage": "speakers", "progress"} while the voices are still told apart after the
+    recognition, and the result has "speakers" (the number of voices found) and "speaker" (1, 2, ... in the order the
+    voices come first) in every segment; a failure of the diarization only leaves them out.
     Closing the connection stops the work after the batch being decoded.
     """
     file = request.files.get("file")
@@ -425,6 +453,15 @@ def transcribe_file():
         max_seconds = min(float(request.form.get("max_seconds", MAX_FILE_SECONDS)), MAX_FILE_SECONDS)
     except ValueError:
         return jsonify({"error": "max_seconds is not a number"}), 400
+    speakers = request.form.get("speakers")
+    if speakers in (None, ""):
+        speakers = None
+    elif speakers == "auto":
+        speakers = 0
+    elif speakers.isdigit() and 2 <= int(speakers) <= MAX_SPEAKERS:
+        speakers = int(speakers)
+    else:
+        return jsonify({"error": f"speakers is auto or 2-{MAX_SPEAKERS}"}), 400
     name = file.filename
 
     tmp_dir = tempfile.mkdtemp()
@@ -441,7 +478,7 @@ def transcribe_file():
         log.info("File %s refused: %s", name, body)
         return jsonify(body), status
 
-    response = Response(cancellable(file_events(tmp_dir, input_path, language, max_seconds, name), name),
+    response = Response(cancellable(file_events(tmp_dir, input_path, language, max_seconds, name, speakers), name),
                         mimetype="application/x-ndjson")
     response.call_on_close(lambda: shutil.rmtree(tmp_dir, ignore_errors=True))
     return response
@@ -493,7 +530,7 @@ def cancellable(events, name):
         yield event(error=str(e), reason="internal")
 
 
-def file_events(tmp_dir, input_path, language, max_seconds, name):
+def file_events(tmp_dir, input_path, language, max_seconds, name, speakers=None):
     started = time.monotonic()
     wav_path = os.path.join(tmp_dir, "audio.wav")
     yield event(stage="converting")
@@ -512,6 +549,15 @@ def file_events(tmp_dir, input_path, language, max_seconds, name):
         return
 
     chunks = speech_chunks(audio)
+    diarization = Diarization(tmp_dir, wav_path, speakers, name) if chunks and speakers is not None else None
+    try:
+        yield from recognize(audio, chunks, language, duration, name, diarization, started)
+    finally:
+        if diarization:
+            diarization.stop()
+
+
+def recognize(audio, chunks, language, duration, name, diarization, started):
     segments, detected, batch_size, repaired, key = [], language, 0, 0, MAIN
     if chunks:
         # the language is detected on the first chunk of speech
@@ -545,14 +591,168 @@ def file_events(tmp_dir, input_path, language, max_seconds, name):
             yield event(stage="checking")
             segments, repaired = repair(whisper, audio, chunks, segments, detected)
 
+    voices = None
+    if diarization:
+        diarization.go()
+        # a line when the share moved, or now and then: the stream must not stay silent for minutes
+        reported, at = -1.0, 0.0
+        while not diarization.done(0.5):
+            if diarization.progress - reported >= 0.01 or time.monotonic() - at >= 15:
+                reported, at = diarization.progress, time.monotonic()
+                yield event(stage="speakers", progress=reported)
+        turns = diarization.result()
+        # no voice at all (music, noise): the text without speakers
+        if turns:
+            voices = assign_voices(segments, turns, duration)
+            log.info("Diarization of %s: %d voices (%s asked) in %.1f s", name, voices,
+                     diarization.speakers or "auto", diarization.took)
+
     log.info("Transcribed file %s (%s, %s, %.0f s of audio, %d chunks, batch %d, %d repaired) in %.1f s",
              name, detected, model_label(key), duration, len(chunks), batch_size, repaired, time.monotonic() - started)
-    yield event(result={
+    result = {
         "text": " ".join(s["text"] for s in segments if s["text"]),
         "language": detected,
         "duration": round(duration, 1),
         "segments": cues(segments)
-    })
+    }
+    if voices is not None:
+        result["speakers"] = voices
+    yield event(result=result)
+
+
+class Diarization:
+    """diarize.py on the WAV of a file: started with the decoding, it loads its model and waits; go() lets it work on
+    the GPU. A thread reads the lines it prints."""
+
+    def __init__(self, tmp_dir, wav_path, speakers, name):
+        self.speakers = speakers
+        self.name = name
+        self.progress = 0.0
+        self.took = 0.0
+        self.turns = None
+        self.ready = False
+        self.started = time.monotonic()
+        # a file, not a pipe: nobody reads the messages of the libraries while it works, a full pipe would stop it
+        self.log_path = os.path.join(tmp_dir, "diarize.log")
+        with open(self.log_path, "w") as errors:
+            self.process = subprocess.Popen([sys.executable, DIARIZE, wav_path, str(speakers)],
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors, text=True)
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        for line in self.process.stdout:
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if "progress" in message:
+                self.progress = message["progress"]
+            elif "turns" in message:
+                self.turns = message["turns"]
+            elif "ready" in message:
+                self.ready = True
+
+    def go(self):
+        """The decoding is over: room on the GPU (ComfyUI waits), then the diarization works."""
+        make_room(DIARIZATION)
+        self.started = time.monotonic()
+        try:
+            self.process.stdin.write("go\n")
+            self.process.stdin.close()
+        except OSError:
+            # it ended already (a failed load): result() tells why
+            pass
+
+    def done(self, timeout):
+        self.reader.join(timeout)
+        return not self.reader.is_alive()
+
+    def result(self):
+        """The turns [start, end, voice], or None when the diarization failed."""
+        self.process.wait()
+        self.took = time.monotonic() - self.started
+        if self.process.returncode != 0 or self.turns is None:
+            try:
+                with open(self.log_path) as errors:
+                    message = errors.read()[-2000:]
+            except OSError:
+                message = ""
+            log.warning("Diarization of %s failed with %s: %s", self.name, self.process.returncode, message)
+            return None
+        return self.turns
+
+    def stop(self):
+        if self.process.poll() is None:
+            self.process.kill()
+            log.info("Diarization of %s stopped", self.name)
+        self.process.wait()
+
+
+def ends_sentence(word):
+    word = word.strip()
+    return word.endswith((".", "!", "?", "…")) and not INITIAL.match(word)
+
+
+def assign_voices(segments, turns, duration):
+    """Gives every word, and every segment without words, the voice that speaks the most of its time (VOICE_NEAR_SECONDS,
+    ISLAND_WORDS), the voices numbered 1, 2, ... in the order they come first. Returns the number of the voices."""
+    voices = sorted({t[2] for t in turns})
+    frames = int(duration / VOICE_FRAME) + 2
+    active = np.zeros((len(voices), frames), dtype=bool)
+    for start, end, voice in turns:
+        active[voices.index(voice), int(start / VOICE_FRAME):int(np.ceil(end / VOICE_FRAME))] = True
+    anyone = active.any(axis=0)
+    near = int(VOICE_NEAR_SECONDS / VOICE_FRAME)
+
+    def voice_of(start, end):
+        first = min(int(start / VOICE_FRAME), frames - 1)
+        last = min(max(int(np.ceil(end / VOICE_FRAME)), first + 1), frames)
+        counts = active[:, first:last].sum(axis=1)
+        if counts.max() > 0:
+            return int(np.argmax(counts))
+        low, high = max(0, first - near), min(frames, last + near)
+        speaking = np.flatnonzero(anyone[low:high])
+        if not len(speaking):
+            return None
+        nearest = low + speaking[np.argmin(np.abs(speaking - ((first + last) / 2 - low)))]
+        return int(np.argmax(active[:, nearest]))
+
+    items = []
+    for s in segments:
+        if s["words"]:
+            items.extend(s["words"])
+        else:
+            items.append(s)
+    for item in items:
+        item["speaker"] = voice_of(item["start"], item["end"])
+    # a word with no voice near it: the voice of the word before (the first ones: of the first word with one)
+    known = next((item["speaker"] for item in items if item["speaker"] is not None), 0)
+    for item in items:
+        if item["speaker"] is None:
+            item["speaker"] = known
+        known = item["speaker"]
+
+    words = [item for item in items if "word" in item]
+    i = 0
+    while i < len(words):
+        j = i
+        while j + 1 < len(words) and words[j + 1]["speaker"] == words[i]["speaker"]:
+            j += 1
+        if (0 < i and j + 1 < len(words) and words[i - 1]["speaker"] == words[j + 1]["speaker"]
+                and j - i + 1 <= ISLAND_WORDS and words[j]["end"] - words[i]["start"] < ISLAND_SECONDS
+                and not ends_sentence(words[i - 1]["word"]) and not ends_sentence(words[j]["word"])):
+            for k in range(i, j + 1):
+                words[k]["speaker"] = words[i - 1]["speaker"]
+        i = j + 1
+
+    numbers = {}
+    for item in items:
+        item["speaker"] = numbers.setdefault(item["speaker"], len(numbers) + 1)
+    for s in segments:
+        if s["words"]:
+            s["speaker"] = s["words"][0]["speaker"]
+    return len(numbers)
 
 
 def segment(s, offset=0.0):
@@ -567,18 +767,26 @@ def cues(segments):
 
     def close():
         if current:
-            result.append({"start": round(current[0]["start"], 2), "end": round(current[-1]["end"], 2),
-                           "text": "".join(w["word"] for w in current).strip()})
+            cue = {"start": round(current[0]["start"], 2), "end": round(current[-1]["end"], 2),
+                   "text": "".join(w["word"] for w in current).strip()}
+            if "speaker" in current[0]:
+                cue["speaker"] = current[0]["speaker"]
+            result.append(cue)
             current.clear()
 
     for s in segments:
         if not s["words"]:
             close()
             if s["text"]:
-                result.append({"start": round(s["start"], 2), "end": round(s["end"], 2), "text": s["text"]})
+                cue = {"start": round(s["start"], 2), "end": round(s["end"], 2), "text": s["text"]}
+                if "speaker" in s:
+                    cue["speaker"] = s["speaker"]
+                result.append(cue)
             continue
         for w in s["words"]:
-            if current and (w["start"] - current[-1]["end"] > CUE_PAUSE_SECONDS
+            # a cue has one voice
+            if current and (w.get("speaker") != current[-1].get("speaker")
+                            or w["start"] - current[-1]["end"] > CUE_PAUSE_SECONDS
                             or w["end"] - current[0]["start"] > CUE_MAX_SECONDS
                             or sum(len(c["word"]) for c in current) + len(w["word"]) > CUE_MAX_CHARS):
                 close()

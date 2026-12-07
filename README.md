@@ -32,7 +32,8 @@ cv-app ──► cv-whisper-app (Spring Boot, :8389) ──► cv-whisper (Pytho
 
 - **Java 25** with **Spring Boot 4.1** - Spring MVC on virtual threads, RestClient (JDK HttpClient), Actuator,
   Micrometer Tracing
-- **Python 3.12** - faster-whisper 1.2 (CTranslate2 4.9), Flask, gunicorn
+- **Python 3.12** - faster-whisper 1.2 (CTranslate2 4.9), Flask, gunicorn; pyannote.audio 4.2 (torch) for who speaks
+  when in a file
 - **NVIDIA CUDA 12.9 + cuDNN 9**, models `large-v3` and the Estonian `large-v3-turbo` of TalTech in `float16`
 - **ffmpeg** - decoding of the audio formats
 - **Docker Compose** - both services on the network `kokoro-net` of CV
@@ -43,8 +44,9 @@ cv-app ──► cv-whisper-app (Spring Boot, :8389) ──► cv-whisper (Pytho
   (Docker Desktop on WSL 2 or the NVIDIA Container Toolkit)
 - The Docker network `kokoro-net`: CV creates it, so CV goes up first (or `docker network create kokoro-net`)
 - About 4 GB of GPU memory while the main model is loaded, 2 GB more while the Estonian one is, 3-4 GB more while a
-  long file is decoded in a batch of 8 (the batch is smaller when less is free); 4.6 GB of disk for the models in the
-  volume `hf-cache`
+  long file is decoded in a batch of 8 (the batch is smaller when less is free), up to 2.7 GB while the speakers of
+  a file are told apart (after its decoding); 4.6 GB of disk for the models in the volume `hf-cache`
+- The diarization model in the volume `diarization-model` (below), put there by hand once
 
 Development: **Java 25**; Maven comes with the wrapper (`mvnw`).
 
@@ -70,6 +72,20 @@ docker compose up -d --build
 - The volume `cuda-cache` keeps the CUDA kernels compiled for the GPU: without it the first request after a new
   container takes ~25 s longer.
 - The first request after a start or an idle half hour loads the model (1-2 s).
+- The speakers of a file (`speakers=` of `/transcribe-file`) are told apart by
+  [pyannote/speaker-diarization-community-1](https://huggingface.co/pyannote/speaker-diarization-community-1)
+  (CC-BY-4.0, by pyannote). It is gated: accept its conditions with a Hugging Face account, download `config.yaml`,
+  `segmentation/pytorch_model.bin`, `embedding/pytorch_model.bin`, `plda/plda.npz` and `plda/xvec_transform.npz` of
+  revision `3533c8cf8e369892e6b79ff1bf80f7b0286a54ee` into a folder `community-1` with these subfolders, and copy it
+  into the volume once (the build and the service download nothing; without it a file with speakers gets its text
+  without them and the log says why):
+
+  ```bash
+  docker run --rm -v whisper_diarization-model:/m -v "<folder with community-1>:/src:ro" busybox cp -r /src/community-1 /m/
+  ```
+
+  The volume is created by `docker compose up` (or ahead with `docker volume create --label
+  com.docker.compose.project=whisper --label com.docker.compose.volume=diarization-model whisper_diarization-model`).
 
 ### Development
 
@@ -127,9 +143,10 @@ Errors come as `{"error": "..."}`:
 
 A request without `file` gets the standard 400 of Spring Boot.
 
-### `POST /transcribe-file/{lang}?maxSeconds=10800`
+### `POST /transcribe-file/{lang}?maxSeconds=10800[&speakers=auto|2..8]`
 
-A long audio file (`multipart/form-data`, field `file`). A file that cannot be taken is refused at once with
+A long audio file (`multipart/form-data`, field `file`). With `speakers` the voices are told apart: the number of
+the people, or `auto` to find it. A file that cannot be taken is refused at once with
 `{"error", "reason"}`: 400 `decode` (not an audio file ffmpeg reads), 415 `video` (has a video track), 413
 `too_long` (longer than `maxSeconds`, with `seconds`). Otherwise the answer is a stream of JSON lines
 (`application/x-ndjson`):
@@ -139,10 +156,16 @@ A long audio file (`multipart/form-data`, field `file`). A file that cannot be t
 {"stage": "recognizing", "progress": 0}
 {"stage": "recognizing", "progress": 0.412}
 {"stage": "checking"}
-{"result": {"text": "...", "language": "et", "duration": 3184.7, "segments": [{"start": 0.1, "end": 4.6, "text": "..."}]}}
+{"stage": "speakers", "progress": 0.73}
+{"result": {"text": "...", "language": "et", "duration": 3184.7, "speakers": 2, "segments": [{"start": 0.1, "end": 4.6, "text": "...", "speaker": 1}]}}
 ```
 
-`segments` are subtitles of up to 6 s made of the word timestamps. An error after the start comes as the last
+`segments` are subtitles of up to 6 s made of the word timestamps. With `speakers` a subtitle ends where the voice
+changes and has `speaker` (1, 2, ... in the order they first speak); `speakers` of the result is their number. The
+voices are found by `diarize.py` (pyannote community-1, language-independent): a process of its own that loads the
+model while the file is decoded and works on the GPU after the decoding, about 1.5 minutes for an hour of audio; the
+`speakers` stage is that work. Without the number (`auto`) a group with less than 5% of the speech and less than 15 s
+is joined to the most similar voice. An error after the start comes as the last
 line, `{"error", "reason"}`: `decode`, `too_long`, or `internal` for any other failure. Closing the connection stops the work.
 
 ### `POST /warmup`
@@ -163,6 +186,9 @@ the first Estonian recording.
 | `WHISPER_IDLE_TIMEOUT`  | `1800`         | seconds without requests before a model is unloaded             |
 | `WHISPER_MAX_VOICE_SECONDS` | `10800`    | the longest audio of `/transcribe`                              |
 | `WHISPER_MAX_FILE_SECONDS` | `14400`     | the longest audio of `/transcribe-file`                         |
+| `DIARIZATION_DEVICE`    | `cuda`         | where `diarize.py` works (on the CPU an hour of audio takes ~40 min) |
+| `DIARIZATION_MODEL`     | `/opt/diarization/community-1` | the folder of the pipeline (the volume `diarization-model`) |
+| `PYANNOTE_METRICS_ENABLED` | `false`     | set in the image: no usage metrics to pyannote.ai               |
 
 Spring Boot (`src/main/resources/application.yml`):
 

@@ -48,15 +48,18 @@ public class WhisperController {
      * with its status, or the stream of JSON lines with the progress and at the end the result.
      *
      * @param maxSeconds the longest audio the caller takes
+     * @param speakers   absent: the voices are not told apart; "auto" or their number: the segments of the result
+     *                   tell who speaks
      */
     @PostMapping(value = "/transcribe-file/{selectedLang}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public void transcribeFile(@PathVariable("selectedLang") String selectedLang,
                                @RequestPart("file") MultipartFile file,
                                @RequestParam("maxSeconds") long maxSeconds,
+                               @RequestParam(value = "speakers", required = false) String speakers,
                                HttpServletResponse servletResponse) throws IOException {
         // written on the request thread (a virtual one) straight to the response: an asynchronous
         // StreamingResponseBody reached the client only at the end
-        try (ClientHttpResponse response = whisperService.transcribeFile(file, selectedLang, maxSeconds);
+        try (ClientHttpResponse response = whisperService.transcribeFile(file, selectedLang, maxSeconds, speakers);
              InputStream in = response.getBody()) {
             servletResponse.setStatus(response.getStatusCode().value());
             MediaType type = response.getHeaders().getContentType();

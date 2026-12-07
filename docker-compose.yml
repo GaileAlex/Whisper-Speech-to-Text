@@ -24,6 +24,9 @@ services:
       - hf-cache:/home/whisper/.cache/huggingface
       # CUDA compiles its kernels for the GPU on the first request (~25 s); keep them across container re-creation
       - cuda-cache:/home/whisper/.nv
+      # pyannote speaker-diarization-community-1 of diarize.py in community-1/: gated on Hugging Face, so it is put here
+      # by hand once (README), never downloaded by the build or the service
+      - diarization-model:/opt/diarization:ro
     environment:
       TZ: Europe/Tallinn
       # before a model load: the running image or video job of ComfyUI waits and gives VRAM back (empty = no ask)
@@ -46,6 +49,7 @@ services:
 volumes:
   hf-cache:
   cuda-cache:
+  diarization-model:
 
 networks:
   kokoro-net:

@@ -79,10 +79,22 @@ class WhisperServiceTest {
                         matchesRegex("(?s).*name=\"max_seconds\".*\r\n\r\n10800\r\n.*"))))
                 .andRespond(withSuccess("{\"stage\": \"converting\"}\n", MediaType.parseMediaType("application/x-ndjson")));
 
-        try (ClientHttpResponse response = service.transcribeFile(FILE, "et-EE", 10800)) {
+        try (ClientHttpResponse response = service.transcribeFile(FILE, "et-EE", 10800, null)) {
             assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
             assertThat(new String(response.getBody().readAllBytes(), StandardCharsets.UTF_8))
                     .isEqualTo("{\"stage\": \"converting\"}\n");
+        }
+        whisper.verify();
+    }
+
+    @Test
+    void transcribeFile_sendsTheSpeakersWhenAsked() throws Exception {
+        whisper.expect(requestTo("http://whisper/transcribe-file"))
+                .andExpect(content().string(matchesRegex("(?s).*name=\"speakers\".*\r\n\r\n3\r\n.*")))
+                .andRespond(withSuccess("{\"stage\": \"converting\"}\n", MediaType.parseMediaType("application/x-ndjson")));
+
+        try (ClientHttpResponse response = service.transcribeFile(FILE, "en-US", 10800, "3")) {
+            assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
         }
         whisper.verify();
     }
@@ -94,7 +106,7 @@ class WhisperServiceTest {
                         .contentType(MediaType.APPLICATION_JSON)
                         .body("{\"error\": \"the audio is too long\", \"reason\": \"too_long\", \"seconds\": 12000}"));
 
-        try (ClientHttpResponse response = service.transcribeFile(FILE, null, 10800)) {
+        try (ClientHttpResponse response = service.transcribeFile(FILE, null, 10800, null)) {
             assertThat(response.getStatusCode()).isEqualTo(HttpStatus.CONTENT_TOO_LARGE);
         }
     }
