@@ -20,7 +20,10 @@ RUN python3 -m venv $VIRTUAL_ENV && pip install --no-cache-dir --upgrade pip
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY whisper_api.py .
+# pyannote.audio 4 sends usage metrics to pyannote.ai unless told not to (diarize.py sets it too)
+ENV PYANNOTE_METRICS_ENABLED=false
+
+COPY whisper_api.py diarize.py ./
 
 # Uploaded media is parsed by ffmpeg, so don't run as root.
 # The model cache lives in ~/.cache/huggingface, the CUDA kernel cache in ~/.nv (both volumes of docker-compose.yml).

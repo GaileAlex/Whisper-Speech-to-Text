@@ -33,6 +33,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.BDDMockito.given;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
@@ -118,13 +119,25 @@ class WhisperControllerTest {
     void transcribeFile_streamsTheLinesOfTheWhisperService() throws Exception {
         String lines = "{\"stage\": \"converting\"}\n{\"stage\": \"recognizing\", \"progress\": 0.5}\n"
                 + "{\"result\": {\"text\": \"tere\", \"language\": \"et\", \"duration\": 1.5, \"segments\": []}}\n";
-        given(whisperService.transcribeFile(any(), eq("et-EE"), eq(10800L)))
+        given(whisperService.transcribeFile(any(), eq("et-EE"), eq(10800L), isNull()))
                 .willReturn(answer(HttpStatus.OK, NDJSON, lines));
 
         mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe-file/et-EE").file(FILE)
                         .param("maxSeconds", "10800"))
                 .andExpect(status().isOk())
                 .andExpect(content().contentTypeCompatibleWith(NDJSON))
+                .andExpect(content().string(lines));
+    }
+
+    @Test
+    void transcribeFile_passesTheSpeakersOn() throws Exception {
+        String lines = "{\"stage\": \"speakers\", \"progress\": 0.5}\n";
+        given(whisperService.transcribeFile(any(), eq("en-US"), eq(10800L), eq("auto")))
+                .willReturn(answer(HttpStatus.OK, NDJSON, lines));
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe-file/en-US").file(FILE)
+                        .param("maxSeconds", "10800").param("speakers", "auto"))
+                .andExpect(status().isOk())
                 .andExpect(content().string(lines));
     }
 
@@ -151,7 +164,7 @@ class WhisperControllerTest {
     @Test
     void transcribeFile_passesARefusalThrough() throws Exception {
         String refusal = "{\"error\": \"the file has a video track\", \"reason\": \"video\"}";
-        given(whisperService.transcribeFile(any(), any(), anyLong()))
+        given(whisperService.transcribeFile(any(), any(), anyLong(), any()))
                 .willReturn(answer(HttpStatus.UNSUPPORTED_MEDIA_TYPE, MediaType.APPLICATION_JSON, refusal));
 
         mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe-file/none").file(FILE)

@@ -68,9 +68,10 @@ public class WhisperService {
      * status: the caller passes it on and closes it.
      *
      * @param maxSeconds the longest audio to take
+     * @param speakers   null: the voices are not told apart; "auto" or their number (2-8)
      * @throws RestClientException when the Python service is unavailable
      */
-    public ClientHttpResponse transcribeFile(MultipartFile file, String lang, long maxSeconds) {
+    public ClientHttpResponse transcribeFile(MultipartFile file, String lang, long maxSeconds, String speakers) {
         String language = toWhisperLanguage(lang);
 
         MultiValueMap<String, Object> parts = new LinkedMultiValueMap<>();
@@ -79,9 +80,13 @@ public class WhisperService {
             parts.add("language", language);
         }
         parts.add("max_seconds", String.valueOf(maxSeconds));
+        if (speakers != null) {
+            parts.add("speakers", speakers);
+        }
 
-        log.info("Transcribing a long file: {} ({} bytes, language: {}, at most {} s)",
-                file.getOriginalFilename(), file.getSize(), language != null ? language : "auto", maxSeconds);
+        log.info("Transcribing a long file: {} ({} bytes, language: {}, at most {} s, speakers: {})",
+                file.getOriginalFilename(), file.getSize(), language != null ? language : "auto", maxSeconds,
+                speakers != null ? speakers : "not told apart");
         return whisperClient.post()
                 .uri("/transcribe-file")
                 .contentType(MediaType.MULTIPART_FORM_DATA)
