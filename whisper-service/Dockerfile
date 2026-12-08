@@ -23,7 +23,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # pyannote.audio 4 sends usage metrics to pyannote.ai unless told not to (diarize.py sets it too)
 ENV PYANNOTE_METRICS_ENABLED=false
 
-COPY whisper_api.py diarize.py ./
+COPY whisper_api.py diarize.py phonetics.py ./
 
 # Uploaded media is parsed by ffmpeg, so don't run as root.
 # The model cache lives in ~/.cache/huggingface, the CUDA kernel cache in ~/.nv (both volumes of docker-compose.yml).

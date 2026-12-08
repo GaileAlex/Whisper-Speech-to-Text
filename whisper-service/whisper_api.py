@@ -25,6 +25,8 @@ from flask import Flask, Response, jsonify, request
 from huggingface_hub import snapshot_download
 from huggingface_hub.errors import LocalEntryNotFoundError
 
+import phonetics
+
 # The models: (repository of the Hugging Face Hub, revision, folder of the CTranslate2 model in it or None). Pinned to a
 # revision: a model is downloaded only when the cache does not have it (a new model or a new revision set here), and
 # a load asks the Hub nothing (faster-whisper asks it at every load of a model given by its name).
@@ -422,6 +424,48 @@ def transcribe():
 
     except Exception as e:
         log.exception("Transcription failed for %s", file.filename)
+        return jsonify({"error": str(e)}), 500
+
+
+# The recordings of the pronunciation exercises: a few words said with pauses
+MAX_MEASURE_SECONDS = 20
+MAX_MEASURE_WORDS = 4
+
+
+@app.post("/measure")
+def measure():
+    """The measures of a short recording of a few words for the pronunciation exercises of the Estonian course
+    (phonetics.py): the length of the sounds and the formants of every word. The CPU only, no model: Whisper takes a
+    more frequent word for a short one said right (kass -> kas), the measures do not."""
+    file = request.files.get("file")
+    if file is None:
+        return jsonify({"error": "no file"}), 400
+    try:
+        count = int(request.form.get("words", "1"))
+    except ValueError:
+        return jsonify({"error": "words must be a number"}), 400
+    if not 1 <= count <= MAX_MEASURE_WORDS:
+        return jsonify({"error": f"words must be 1-{MAX_MEASURE_WORDS}"}), 400
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            input_path = os.path.join(tmp_dir, "input")
+            wav_path = os.path.join(tmp_dir, "audio.wav")
+            file.save(input_path)
+            try:
+                convert_to_wav(input_path, wav_path, MAX_MEASURE_SECONDS)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+                log.warning("ffmpeg failed for %s: %s", file.filename, (e.stderr or "timeout").strip())
+                return jsonify({"error": "cannot decode audio"}), 400
+            audio = decode_audio(wav_path, sampling_rate=SAMPLING_RATE)
+        start = time.monotonic()
+        words = phonetics.measure(audio, count)
+        log.info("Measured %s (%d words asked, %.1f s of audio) in %.2f s: %s", file.filename, count,
+                 len(audio) / SAMPLING_RATE, time.monotonic() - start, "heard" if words else "fewer words heard")
+        if words is None:
+            return jsonify({"error": "fewer words heard than asked", "reason": "words"}), 422
+        return jsonify({"words": words})
+    except Exception as e:
+        log.exception("Measuring failed for %s", file.filename)
         return jsonify({"error": str(e)}), 500
 
 
