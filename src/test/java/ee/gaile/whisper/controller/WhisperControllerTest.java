@@ -55,24 +55,26 @@ class WhisperControllerTest {
 
     @Test
     void transcribe_returnsResult() throws Exception {
-        given(whisperService.transcribe(any(), eq("et-EE"), eq(false))).willReturn(
+        given(whisperService.transcribe(any(), eq("et-EE"), eq(false), eq(false))).willReturn(
                 new TranscriptionResult("tere", "et", List.of(new TranscriptionResult.Segment(0.0, 1.5, "tere")),
-                        null));
+                        null, null));
 
         mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe/et-EE").file(FILE))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.text").value("tere"))
                 .andExpect(jsonPath("$.language").value("et"))
                 .andExpect(jsonPath("$.segments[0].end").value(1.5))
-                // no speech field unless it was asked for: the response of the older clients is unchanged
-                .andExpect(jsonPath("$.speech").doesNotExist());
+                // no speech or words unless they were asked for: the response of the older clients is unchanged
+                .andExpect(jsonPath("$.speech").doesNotExist())
+                .andExpect(jsonPath("$.words").doesNotExist());
     }
 
     @Test
     void transcribe_withSpeech_returnsSpeechIntervals() throws Exception {
-        given(whisperService.transcribe(any(), eq("en-US"), eq(true))).willReturn(
+        given(whisperService.transcribe(any(), eq("en-US"), eq(true), eq(false))).willReturn(
                 new TranscriptionResult("I went home", "en", List.of(),
-                        List.of(new TranscriptionResult.Interval(0.5, 1.2), new TranscriptionResult.Interval(1.9, 2.4))));
+                        List.of(new TranscriptionResult.Interval(0.5, 1.2), new TranscriptionResult.Interval(1.9, 2.4)),
+                        null));
 
         mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe/en-US").file(FILE).param("speech", "true"))
                 .andExpect(status().isOk())
@@ -82,10 +84,25 @@ class WhisperControllerTest {
     }
 
     @Test
+    void transcribe_withWords_returnsTheTimesOfTheWords() throws Exception {
+        given(whisperService.transcribe(any(), eq("en-US"), eq(false), eq(true))).willReturn(
+                new TranscriptionResult("I went home", "en", List.of(), null,
+                        List.of(new TranscriptionResult.Word(0.5, 0.7, "I"),
+                                new TranscriptionResult.Word(0.7, 1.0, "went"))));
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe/en-US").file(FILE).param("words", "true"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.words.length()").value(2))
+                .andExpect(jsonPath("$.words[1].word").value("went"))
+                .andExpect(jsonPath("$.words[1].start").value(0.7))
+                .andExpect(jsonPath("$.speech").doesNotExist());
+    }
+
+    @Test
     void transcribe_passesWhisperErrorThrough() throws Exception {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
-        given(whisperService.transcribe(any(), any(), anyBoolean())).willThrow(HttpClientErrorException.create(
+        given(whisperService.transcribe(any(), any(), anyBoolean(), anyBoolean())).willThrow(HttpClientErrorException.create(
                 HttpStatus.BAD_REQUEST, "Bad Request", headers,
                 "{\"error\":\"cannot decode audio\"}".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
 
@@ -97,7 +114,7 @@ class WhisperControllerTest {
 
     @Test
     void transcribe_returnsBadGatewayWhenWhisperIsDown() throws Exception {
-        given(whisperService.transcribe(any(), any(), anyBoolean())).willThrow(
+        given(whisperService.transcribe(any(), any(), anyBoolean(), anyBoolean())).willThrow(
                 new ResourceAccessException("I/O error", new ConnectException("Connection refused")));
 
         mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe/none").file(FILE))
@@ -107,7 +124,7 @@ class WhisperControllerTest {
 
     @Test
     void transcribe_returnsGatewayTimeoutOnWhisperTimeout() throws Exception {
-        given(whisperService.transcribe(any(), any(), anyBoolean())).willThrow(
+        given(whisperService.transcribe(any(), any(), anyBoolean(), anyBoolean())).willThrow(
                 new ResourceAccessException("I/O error", new HttpTimeoutException("request timed out")));
 
         mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe/none").file(FILE))

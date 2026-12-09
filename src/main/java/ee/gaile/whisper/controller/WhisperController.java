@@ -35,12 +35,14 @@ public class WhisperController {
 
     /**
      * @param speech true: the result has the intervals of speech too, see {@link TranscriptionResult#speech()}
+     * @param words  true: the result has the times of the words too, see {@link TranscriptionResult#words()}
      */
     @PostMapping(value = "/transcribe/{selectedLang}", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
     public TranscriptionResult whisperTranscribe(@PathVariable("selectedLang") String selectedLang,
                                                  @RequestPart("file") MultipartFile file,
-                                                 @RequestParam(value = "speech", defaultValue = "false") boolean speech) {
-        return whisperService.transcribe(file, selectedLang, speech);
+                                                 @RequestParam(value = "speech", defaultValue = "false") boolean speech,
+                                                 @RequestParam(value = "words", defaultValue = "false") boolean words) {
+        return whisperService.transcribe(file, selectedLang, speech, words);
     }
 
     /**

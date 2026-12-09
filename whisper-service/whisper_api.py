@@ -365,6 +365,8 @@ def transcribe():
     if language in ("", "none"):
         language = None
     with_speech = request.form.get("speech") == "true"
+    # the times of the words too: the mistakes page of CV plays a mistake from the recording at its words
+    with_words = request.form.get("words") == "true"
     speech = None
 
     try:
@@ -398,9 +400,15 @@ def transcribe():
                     vad_parameters=VOICE_VAD,
                     # with the previous text as the prompt one misrecognized phrase gets repeated in the next segments
                     condition_on_previous_text=False,
-                    without_timestamps=len(audio) / SAMPLING_RATE <= SHORT_AUDIO_SECONDS
+                    without_timestamps=len(audio) / SAMPLING_RATE <= SHORT_AUDIO_SECONDS,
+                    word_timestamps=with_words
                 )
                 # segments is a lazy generator: the actual decoding happens here
+                segments = list(segments)
+                words = [
+                    {"start": round(w.start, 2), "end": round(w.end, 2), "word": w.word.strip()}
+                    for s in segments for w in (s.words or [])
+                ] if with_words else None
                 segments = [
                     {"start": s.start, "end": s.end, "text": s.text.strip()}
                     for s in segments
@@ -420,6 +428,8 @@ def transcribe():
         }
         if speech is not None:
             result["speech"] = speech
+        if words is not None:
+            result["words"] = words
         return jsonify(result)
 
     except Exception as e:

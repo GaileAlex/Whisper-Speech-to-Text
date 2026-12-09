@@ -26,9 +26,10 @@ public class WhisperService {
 
     /**
      * @param speech also the intervals of speech, for the pause analysis
+     * @param words  also the times of the words, to play a word from the recording
      * @throws RestClientException when the Python service fails or is unavailable
      */
-    public TranscriptionResult transcribe(MultipartFile file, String lang, boolean speech) {
+    public TranscriptionResult transcribe(MultipartFile file, String lang, boolean speech, boolean words) {
         String filename = file.getOriginalFilename();
         String language = toWhisperLanguage(lang);
 
@@ -40,9 +41,12 @@ public class WhisperService {
         if (speech) {
             parts.add("speech", "true");
         }
+        if (words) {
+            parts.add("words", "true");
+        }
 
-        log.info("Transcribing file: {} ({} bytes, language: {}{})",
-                filename, file.getSize(), language != null ? language : "auto", speech ? ", speech intervals" : "");
+        log.info("Transcribing file: {} ({} bytes, language: {}{}{})", filename, file.getSize(),
+                language != null ? language : "auto", speech ? ", speech intervals" : "", words ? ", words" : "");
 
         TranscriptionResult result;
         try {
