@@ -22,6 +22,7 @@ import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.hamcrest.Matchers.allOf;
 import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.matchesRegex;
+import static org.hamcrest.Matchers.not;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.content;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
@@ -50,10 +51,29 @@ class WhisperServiceTest {
                         {"text": "tere", "language": "et", "segments": [{"start": 0.0, "end": 1.5, "text": "tere"}],
                          "speech": [{"start": 0.5, "end": 1.2}]}""", MediaType.APPLICATION_JSON));
 
-        TranscriptionResult result = service.transcribe(FILE, "et-EE", true);
+        TranscriptionResult result = service.transcribe(FILE, "et-EE", true, false);
 
         assertThat(result.text()).isEqualTo("tere");
         assertThat(result.speech()).containsExactly(new TranscriptionResult.Interval(0.5, 1.2));
+        assertThat(result.words()).isNull();
+        whisper.verify();
+    }
+
+    @Test
+    void transcribe_sendsTheWordsFlagAndReadsTheWords() {
+        whisper.expect(requestTo("http://whisper/transcribe"))
+                .andExpect(content().string(allOf(
+                        matchesRegex("(?s).*name=\"words\".*\r\n\r\ntrue\r\n.*"),
+                        not(containsString("name=\"speech\"")))))
+                .andRespond(withSuccess("""
+                        {"text": "I went", "language": "en", "segments": [],
+                         "words": [{"start": 0.5, "end": 0.7, "word": "I"}, {"start": 0.7, "end": 1.0, "word": "went"}]}""",
+                        MediaType.APPLICATION_JSON));
+
+        TranscriptionResult result = service.transcribe(FILE, "en-US", false, true);
+
+        assertThat(result.words()).containsExactly(new TranscriptionResult.Word(0.5, 0.7, "I"),
+                new TranscriptionResult.Word(0.7, 1.0, "went"));
         whisper.verify();
     }
 
@@ -65,7 +85,7 @@ class WhisperServiceTest {
                         .body("{\"error\": \"cannot decode audio\"}"));
 
         assertThatExceptionOfType(HttpClientErrorException.class)
-                .isThrownBy(() -> service.transcribe(FILE, null, false))
+                .isThrownBy(() -> service.transcribe(FILE, null, false, false))
                 .satisfies(e -> assertThat(e.getResponseBodyAsString()).contains("cannot decode audio"));
     }
 
