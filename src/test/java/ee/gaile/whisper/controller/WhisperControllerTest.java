@@ -55,7 +55,7 @@ class WhisperControllerTest {
 
     @Test
     void transcribe_returnsResult() throws Exception {
-        given(whisperService.transcribe(any(), eq("et-EE"), eq(false), eq(false))).willReturn(
+        given(whisperService.transcribe(any(), eq("et-EE"), eq(false), eq(false), isNull())).willReturn(
                 new TranscriptionResult("tere", "et", List.of(new TranscriptionResult.Segment(0.0, 1.5, "tere")),
                         null, null));
 
@@ -71,7 +71,7 @@ class WhisperControllerTest {
 
     @Test
     void transcribe_withSpeech_returnsSpeechIntervals() throws Exception {
-        given(whisperService.transcribe(any(), eq("en-US"), eq(true), eq(false))).willReturn(
+        given(whisperService.transcribe(any(), eq("en-US"), eq(true), eq(false), isNull())).willReturn(
                 new TranscriptionResult("I went home", "en", List.of(),
                         List.of(new TranscriptionResult.Interval(0.5, 1.2), new TranscriptionResult.Interval(1.9, 2.4)),
                         null));
@@ -85,7 +85,7 @@ class WhisperControllerTest {
 
     @Test
     void transcribe_withWords_returnsTheTimesOfTheWords() throws Exception {
-        given(whisperService.transcribe(any(), eq("en-US"), eq(false), eq(true))).willReturn(
+        given(whisperService.transcribe(any(), eq("en-US"), eq(false), eq(true), isNull())).willReturn(
                 new TranscriptionResult("I went home", "en", List.of(), null,
                         List.of(new TranscriptionResult.Word(0.5, 0.7, "I"),
                                 new TranscriptionResult.Word(0.7, 1.0, "went"))));
@@ -99,12 +99,23 @@ class WhisperControllerTest {
     }
 
     @Test
+    void transcribe_passesThePromptOn() throws Exception {
+        given(whisperService.transcribe(any(), eq("et-EE"), eq(false), eq(false), eq("null, üks, kaks, kolm")))
+                .willReturn(new TranscriptionResult("Kolm.", "et", List.of(), null, null));
+
+        mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe/et-EE").file(FILE)
+                        .param("prompt", "null, üks, kaks, kolm"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.text").value("Kolm."));
+    }
+
+    @Test
     void transcribe_passesWhisperErrorThrough() throws Exception {
         HttpHeaders headers = new HttpHeaders();
         headers.setContentType(MediaType.APPLICATION_JSON);
-        given(whisperService.transcribe(any(), any(), anyBoolean(), anyBoolean())).willThrow(HttpClientErrorException.create(
-                HttpStatus.BAD_REQUEST, "Bad Request", headers,
-                "{\"error\":\"cannot decode audio\"}".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
+        given(whisperService.transcribe(any(), any(), anyBoolean(), anyBoolean(), any())).willThrow(
+                HttpClientErrorException.create(HttpStatus.BAD_REQUEST, "Bad Request", headers,
+                        "{\"error\":\"cannot decode audio\"}".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
 
         mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe/none").file(FILE))
                 .andExpect(status().isBadRequest())
@@ -114,7 +125,7 @@ class WhisperControllerTest {
 
     @Test
     void transcribe_returnsBadGatewayWhenWhisperIsDown() throws Exception {
-        given(whisperService.transcribe(any(), any(), anyBoolean(), anyBoolean())).willThrow(
+        given(whisperService.transcribe(any(), any(), anyBoolean(), anyBoolean(), any())).willThrow(
                 new ResourceAccessException("I/O error", new ConnectException("Connection refused")));
 
         mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe/none").file(FILE))
@@ -124,7 +135,7 @@ class WhisperControllerTest {
 
     @Test
     void transcribe_returnsGatewayTimeoutOnWhisperTimeout() throws Exception {
-        given(whisperService.transcribe(any(), any(), anyBoolean(), anyBoolean())).willThrow(
+        given(whisperService.transcribe(any(), any(), anyBoolean(), anyBoolean(), any())).willThrow(
                 new ResourceAccessException("I/O error", new HttpTimeoutException("request timed out")));
 
         mockMvc.perform(MockMvcRequestBuilders.multipart("/transcribe/none").file(FILE))

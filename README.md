@@ -106,6 +106,8 @@ A voice message. `lang`: `en-US`, `et-EE`, `ru`, ...; `none` - the language is d
 |----------|----------|-------------------------------------------------------------------------------|
 | `file`   | yes      | audio in a format ffmpeg reads (webm, mp3, m4a, ogg, wav, flac, ...)          |
 | `speech` | no       | `true` - also the intervals of speech (see below)                             |
+| `words`  | no       | `true` - also the times of the words (`words`: `start`, `end`, `word`)        |
+| `prompt` | no       | the words the speech is expected to have, given to the model as the text before it (the numbers drill of CV: the number words, so a single "kolm" is not heard as "palun"); at most 1000 characters |
 
 ```bash
 curl -F file=@answer.webm -F speech=true http://localhost:8389/transcribe/en-US

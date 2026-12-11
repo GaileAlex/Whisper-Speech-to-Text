@@ -51,7 +51,7 @@ class WhisperServiceTest {
                         {"text": "tere", "language": "et", "segments": [{"start": 0.0, "end": 1.5, "text": "tere"}],
                          "speech": [{"start": 0.5, "end": 1.2}]}""", MediaType.APPLICATION_JSON));
 
-        TranscriptionResult result = service.transcribe(FILE, "et-EE", true, false);
+        TranscriptionResult result = service.transcribe(FILE, "et-EE", true, false, null);
 
         assertThat(result.text()).isEqualTo("tere");
         assertThat(result.speech()).containsExactly(new TranscriptionResult.Interval(0.5, 1.2));
@@ -70,10 +70,34 @@ class WhisperServiceTest {
                          "words": [{"start": 0.5, "end": 0.7, "word": "I"}, {"start": 0.7, "end": 1.0, "word": "went"}]}""",
                         MediaType.APPLICATION_JSON));
 
-        TranscriptionResult result = service.transcribe(FILE, "en-US", false, true);
+        TranscriptionResult result = service.transcribe(FILE, "en-US", false, true, null);
 
         assertThat(result.words()).containsExactly(new TranscriptionResult.Word(0.5, 0.7, "I"),
                 new TranscriptionResult.Word(0.7, 1.0, "went"));
+        whisper.verify();
+    }
+
+    @Test
+    void transcribe_sendsThePromptInUtf8() {
+        whisper.expect(requestTo("http://whisper/transcribe"))
+                .andExpect(content().string(matchesRegex(
+                        "(?s).*name=\"prompt\".*\r\n\r\nnull, üks, kaks, kolm\r\n.*")))
+                .andRespond(withSuccess("{\"text\": \"Kolm.\", \"language\": \"et\", \"segments\": []}",
+                        MediaType.APPLICATION_JSON));
+
+        assertThat(service.transcribe(FILE, "et-EE", false, false, " null, üks, kaks, kolm ").text())
+                .isEqualTo("Kolm.");
+        whisper.verify();
+    }
+
+    @Test
+    void transcribe_sendsNoBlankPrompt() {
+        whisper.expect(requestTo("http://whisper/transcribe"))
+                .andExpect(content().string(not(containsString("name=\"prompt\""))))
+                .andRespond(withSuccess("{\"text\": \"tere\", \"language\": \"et\", \"segments\": []}",
+                        MediaType.APPLICATION_JSON));
+
+        service.transcribe(FILE, "et-EE", false, false, " ");
         whisper.verify();
     }
 
@@ -85,7 +109,7 @@ class WhisperServiceTest {
                         .body("{\"error\": \"cannot decode audio\"}"));
 
         assertThatExceptionOfType(HttpClientErrorException.class)
-                .isThrownBy(() -> service.transcribe(FILE, null, false, false))
+                .isThrownBy(() -> service.transcribe(FILE, null, false, false, null))
                 .satisfies(e -> assertThat(e.getResponseBodyAsString()).contains("cannot decode audio"));
     }
 
