@@ -68,6 +68,11 @@ CONVERT_TIMEOUT = 15 * 60
 # Voice messages (/transcribe): the longest audio accepted. A few MB of a low bitrate can hold hours, which decode
 # to gigabytes of samples a request
 MAX_VOICE_SECONDS = int(os.getenv("WHISPER_MAX_VOICE_SECONDS", 3 * 3600))
+# The words a voice message is expected to have (the numbers drill of CV gives the number words), given to the model as
+# the text before it. Measured 2026-12-11 on a learner saying single number words: "kolm" heard as "Palun" or "Aitäh"
+# 2 times of 5 without it, 0 of 5 with it; words that are no numbers (palun, aitäh, tere) stayed as they were. The
+# model keeps only the last ~220 tokens of a prompt: a longer one is cut here
+MAX_PROMPT_CHARS = 1000
 # Files (/transcribe-file): the longest audio accepted when the caller sets no lower limit
 MAX_FILE_SECONDS = int(os.getenv("WHISPER_MAX_FILE_SECONDS", 4 * 3600))
 # The speech is cut into chunks of one window of the model and the chunks are decoded in batches. Measured with
@@ -367,6 +372,7 @@ def transcribe():
     with_speech = request.form.get("speech") == "true"
     # the times of the words too: the mistakes page of CV plays a mistake from the recording at its words
     with_words = request.form.get("words") == "true"
+    prompt = (request.form.get("prompt") or "").strip()[:MAX_PROMPT_CHARS] or None
     speech = None
 
     try:
@@ -401,7 +407,8 @@ def transcribe():
                     # with the previous text as the prompt one misrecognized phrase gets repeated in the next segments
                     condition_on_previous_text=False,
                     without_timestamps=len(audio) / SAMPLING_RATE <= SHORT_AUDIO_SECONDS,
-                    word_timestamps=with_words
+                    word_timestamps=with_words,
+                    initial_prompt=prompt
                 )
                 # segments is a lazy generator: the actual decoding happens here
                 segments = list(segments)
@@ -418,8 +425,9 @@ def transcribe():
             if with_speech:
                 speech = speech_intervals(audio)
 
-        log.info("Transcribed %s (%s, %s, %.0f s of audio) in %.2f s",
-                 file.filename, info.language, model_label(key), info.duration, time.monotonic() - start)
+        log.info("Transcribed %s (%s, %s, %.0f s of audio%s) in %.2f s",
+                 file.filename, info.language, model_label(key), info.duration,
+                 f", prompt of {len(prompt.split())} words" if prompt else "", time.monotonic() - start)
 
         result = {
             "text": " ".join(s["text"] for s in segments),
