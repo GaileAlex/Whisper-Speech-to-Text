@@ -1,6 +1,6 @@
-"""Measures of a short recording of a few words for the pronunciation exercises of the Estonian course (lesson 0,
-2026-12-08): the words are found by the pauses between them, then every word gets the length of its sounds and the
-formants of its loudest vowel. The exercises compare the words of a pair said by the same speaker one after another
+"""Measures of a short recording of a few words for the pronunciation exercises of lesson 0 of the Estonian course
+(2026-12-08) and of the English one (2026-12-12): the words are found by the pauses between them, then every word gets
+the length of its sounds and the formants of its loudest vowel. The exercises compare the words of a pair said by the same speaker one after another
 (kas - kass, korv - kõrv), so the numbers need no calibration to a voice, a microphone or a speed.
 
 Whisper is not used: on one short word it takes the more frequent word (kass -> kas, luku -> lugu) even when the
@@ -157,6 +157,44 @@ def syllable_ratio(audio, start, end):
     return round(first_syllable / second_syllable, 3)
 
 
+def vowel_ms(audio, start, end):
+    """The length of the loud vowel of a word: the frames of band_db within 10 dB of its peak, around the peak. The
+    measure of the English pairs of length (full - fool) and of a voiced end (bat - bad, leaf - leave: the vowel before
+    a voiced consonant is longer, 1.1-1.5 times in the 12 English voices of stage 0, 2026-12-12, 1.4-2 times in the
+    owner's test recording). The length of the whole word does not show it: the voiceless consonant after the vowel
+    takes the time back."""
+    db = band_db(audio[start:end])
+    if len(db) == 0:
+        return 0
+    peak = int(np.argmax(db))
+    left = peak
+    while left > 0 and db[left - 1] > db[peak] - 10:
+        left -= 1
+    right = peak
+    while right < len(db) - 1 and db[right + 1] > db[peak] - 10:
+        right += 1
+    return (right - left + 1) * 10
+
+
+def stress(audio, start, end):
+    """The first syllable of a word of two louder than the second one: the dB of the vowel peak of the first syllable
+    minus the one of the second, plus 20 to keep the measure positive (the words of a pair are compared by a ratio).
+    REcord over reCORD, PREsent over preSENT: 1.2-2.5 times in 11 of 12 English voices (stage 0, 2026-12-12), yet not
+    in the owner's test recording, where only DEsert over deSSERT came out (1.5, said wrong 0.95). None for a word of
+    one syllable."""
+    db = band_db(audio[start:end])
+    n = len(db)
+    if n < 8:
+        return None
+    first = int(np.argmax(db))
+    others = [i for i in range(n) if abs(i - first) >= 10]
+    if not others:
+        return None
+    second = max(others, key=lambda i: db[i])
+    a, b = sorted((first, second))
+    return round(max(float(db[a] - db[b]) + 20, 0.1), 2)
+
+
 def resample(samples, rate):
     """Band-limited resampling by the FFT: enough for the 25 ms windows of the formants."""
     length = int(round(len(samples) * rate / SAMPLING_RATE))
@@ -250,5 +288,7 @@ def measure(audio, count):
             "syllables": syllable_ratio(audio, start, end),
             "f1": formants[0] if formants else None,
             "f2": formants[1] if formants else None,
+            "vowel_ms": vowel_ms(audio, start, end),
+            "stress": stress(audio, start, end),
         })
     return result
