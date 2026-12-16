@@ -75,6 +75,11 @@ MAX_VOICE_SECONDS = int(os.getenv("WHISPER_MAX_VOICE_SECONDS", 3 * 3600))
 MAX_PROMPT_CHARS = 1000
 # Files (/transcribe-file): the longest audio accepted when the caller sets no lower limit
 MAX_FILE_SECONDS = int(os.getenv("WHISPER_MAX_FILE_SECONDS", 4 * 3600))
+# A file that decodes to less audio than this is refused as one that cannot be read: ffmpeg may read next to nothing
+# of a file and still exit without an error. Seen 2026-12-16: an M4A of 68 MB decoded to 0 s, and the visitor was told
+# "no speech". An M4A whose table of samples is empty or broken does that ("missing mandatory atoms, broken header":
+# the sound is in the file, its index does not list it); broken packets and unknown codecs make ffmpeg fail
+MIN_FILE_SECONDS = 0.5
 # The speech is cut into chunks of one window of the model and the chunks are decoded in batches. Measured with
 # float16 on an hour of speech: batch 8 decodes it 6 times faster than the sequential way and takes 3.3 GB of VRAM
 # over the loaded model, batch 4 - 1.7 GB. The batch is chosen by the free VRAM (Ollama shares the GPU).
@@ -309,12 +314,13 @@ def model_for(language, audio, vad_filter):
 
 
 def convert_to_wav(input_path, output_path, max_seconds=None):
+    """The errors ffmpeg printed: a file it reads only in part, or not at all, may give them with a success."""
     command = ["ffmpeg", "-nostdin", "-loglevel", "error", "-y", *INPUT_GUARD, "-i", input_path]
     if max_seconds:
         command += ["-t", str(max_seconds)]
     command += ["-ar", str(SAMPLING_RATE), "-ac", "1", "-c:a", "pcm_s16le", output_path]
-    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
-                   timeout=CONVERT_TIMEOUT)
+    return subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                          timeout=CONVERT_TIMEOUT).stderr
 
 
 def speech_intervals(audio):
@@ -574,6 +580,25 @@ def probe(path, max_seconds):
     return None
 
 
+def described(path):
+    """What ffprobe tells of a file, for the log of one that gave no audio: the container and its streams."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", *INPUT_GUARD, "-show_entries",
+             "format=format_name,duration,bit_rate:stream=codec_type,codec_name,codec_tag_string,profile,sample_rate,"
+             "channels,duration,nb_frames", "-of", "compact", path],
+            capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return "ffprobe: timeout"
+    return " | ".join(line for line in (result.stdout + result.stderr).splitlines() if line.strip())
+
+
+def first_lines(text, count=5):
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    more = f" (+{len(lines) - count} lines)" if len(lines) > count else ""
+    return "; ".join(lines[:count]) + more
+
+
 def event(**fields):
     return json.dumps(fields, ensure_ascii=False) + "\n"
 
@@ -598,14 +623,22 @@ def file_events(tmp_dir, input_path, language, max_seconds, name, speakers=None)
     yield event(stage="converting")
     try:
         # a second over the limit tells a file that is too long from one that just fits
-        convert_to_wav(input_path, wav_path, max_seconds + 1)
+        errors = convert_to_wav(input_path, wav_path, max_seconds + 1)
     except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         log.warning("ffmpeg failed for %s: %s", name, (e.stderr or "timeout").strip())
         yield event(error="cannot decode audio", reason="decode")
         return
-    os.remove(input_path)
     audio = decode_audio(wav_path, sampling_rate=SAMPLING_RATE)
     duration = len(audio) / SAMPLING_RATE
+    if duration < MIN_FILE_SECONDS:
+        log.warning("File %s refused: %.2f s of audio decoded; %s; ffmpeg: %s", name, duration, described(input_path),
+                    first_lines(errors) or "no errors")
+        yield event(error="no audio decoded", reason="decode")
+        return
+    if errors.strip():
+        # a file read in part: its text may end early
+        log.warning("ffmpeg on %s (%.0f s of audio decoded): %s", name, duration, first_lines(errors))
+    os.remove(input_path)
     if duration > max_seconds:
         yield event(error="the audio is too long", reason="too_long", seconds=round(duration))
         return
